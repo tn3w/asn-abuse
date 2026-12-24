@@ -1,8 +1,9 @@
 """Write abuse-contacts.tsv, the abuse mailbox of every delegated ASN.
 
-Takes the abuse mailbox from the RIPE database where it has one, then samples the
-prefixes of every other delegated ASN, asks Abusix for the abuse contact of every
-sample and keeps the mailbox most of them agree on.
+Takes the abuse mailbox from the RIPE database where it has one. For every other ASN
+it asks Abusix for the contact of the address blocks that the holder of the ASN holds
+itself. Only holders without such blocks are judged by the prefixes the ASN announces,
+which may belong to others, so a mailbox of another holder does not count there.
 """
 
 import datetime
@@ -36,6 +37,18 @@ TIMEOUT = 3
 EMAIL = re.compile(r"[a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}")
 PLACEHOLDER_USERS = {"removed", "hmchanged", "noreply", "email", "na"}
 REGISTRY_DOMAINS = {"apnic.net", "ripe.net", "arin.net", "lacnic.net", "afrinic.net"}
+# Desks of providers for blocks they lend, never the contact of the ASN that uses them.
+PROVIDER_MAILBOXES = {"abuse-mail@verizonbusiness.com", "support@ipv4.global"}
+# The national registries of Asia, whose members all appear under the registry's own id.
+NATIONAL_REGISTRIES = {
+    "A918EDB2",  # IRINN, India
+    "A9186214",  # IDNIC, Indonesia
+    "A9162E3D",  # CNNIC, China
+    "A9149F3E",  # KRNIC, Korea
+    "A91A560A",  # VNNIC, Vietnam
+    "A91A7381",  # JPNIC, Japan
+    "A91BDB29",  # TWNIC, Taiwan
+}
 
 SERVERS = sorted({info[4][0] for info in socket.getaddrinfo(
     ABUSIX_SERVER, 53, socket.AF_INET, socket.SOCK_DGRAM)})
@@ -45,7 +58,8 @@ LOCAL = local()
 def is_placeholder(email: str) -> bool:
     """Whether an address is a redaction, a filler value or a registry desk."""
     user, _, domain = email.partition("@")
-    return (user.replace(".", "").replace("-", "").replace("_", "") in PLACEHOLDER_USERS
+    user = user.replace(".", "").replace("-", "").replace("_", "")
+    return (user in PLACEHOLDER_USERS or user.startswith("invalid")
             or domain in REGISTRY_DOMAINS)
 
 
@@ -60,16 +74,27 @@ def sample(prefixes: list[tuple[int, str]]) -> list[str]:
     return [address for _, address in largest + rest]
 
 
-def delegated_asns() -> set[int]:
-    """Every ASN a registry has handed out, routed or not."""
+def delegations() -> tuple[dict[int, str], dict[str, list[tuple[int, str]]]]:
+    """The holder of every ASN a registry has handed out, routed or not, and the prefix
+    length and start address of every block of a holder."""
     with urllib.request.urlopen(DELEGATED_URL, timeout=60) as response:
         lines = response.read().decode(errors="replace").splitlines()
-    asns: set[int] = set()
+    holders: dict[int, str] = {}
+    blocks: dict[str, list[tuple[int, str]]] = {}
     for line in lines:
         parts = line.split("|")
-        if len(parts) > 6 and parts[2] == "asn" and parts[6] in ("assigned", "allocated"):
-            asns.update(range(int(parts[3]), int(parts[3]) + int(parts[4])))
-    return asns
+        if len(parts) < 8 or parts[6] not in ("assigned", "allocated"):
+            continue
+        kind, start, size, holder = parts[2], parts[3], int(parts[4]), parts[7]
+        if holder in NATIONAL_REGISTRIES:
+            holder = ""
+        if kind == "asn":
+            asns = range(int(start), int(start) + size)
+            holders.update((asn, holder or f"AS{asn}") for asn in asns)
+        elif holder:
+            length = size if kind == "ipv6" else 33 - size.bit_length()
+            blocks.setdefault(holder, []).append((length, start))
+    return holders, blocks
 
 
 def latest_routeviews_file(folder: str, prefix: str) -> str:
@@ -170,19 +195,22 @@ def query_name(address: str) -> str:
     return ".".join(reversed(address.split("."))) + "." + ABUSIX_ZONE
 
 
-def sampled_names() -> dict[int, list[str]]:
-    """Query names per ASN, sampled separately for IPv4 and IPv6 because their
-    prefix lengths are not comparable."""
+def query_names(prefixes: set[tuple[int, str]]) -> list[str]:
+    """Query names of a sample, taken separately for IPv4 and IPv6 because their prefix
+    lengths are not comparable."""
+    families = ([prefix for prefix in prefixes if (":" in prefix[1]) == is_ipv6]
+                for is_ipv6 in (False, True))
+    return [query_name(address) for family in families for address in sample(family)]
+
+
+def announced_prefixes() -> dict[int, set[tuple[int, str]]]:
     rows = [row for table in ROUTEVIEWS_TABLES for row in read_table(*table)]
     rows += [row for url in APNIC_TABLE_URLS for row in read_apnic_table(url)]
     rows += read_range_table(RANGE_TABLE_URL)
-    prefixes: dict[tuple[int, bool], set[tuple[int, str]]] = {}
+    prefixes: dict[int, set[tuple[int, str]]] = {}
     for asn, length, address in rows:
-        prefixes.setdefault((asn, ":" in address), set()).add((length, address))
-    names: dict[int, list[str]] = {}
-    for (asn, _), family_prefixes in prefixes.items():
-        names.setdefault(asn, []).extend(map(query_name, sample(list(family_prefixes))))
-    return names
+        prefixes.setdefault(asn, set()).add((length, address))
+    return prefixes
 
 
 def encode_query(query_id: int, name: str) -> bytes:
@@ -254,16 +282,39 @@ def best_mailbox(votes: Counter[str]) -> str | None:
     return max(real)[2] if real else None
 
 
-def build() -> None:
-    universe = delegated_asns()
-    targets = {asn: names for asn, names in sampled_names().items() if asn in universe}
-    found = {asn: box for asn, box in ripe_mailboxes().items() if asn in universe}
-    remaining = {asn: names for asn, names in targets.items() if asn not in found}
-    print(f"{len(universe)} asns, {len(found)} from RIPE, {len(remaining)} for Abusix")
+def ask_abusix(prefixes: dict) -> dict:
+    """The votes of Abusix for each key of the prefixes."""
     with ThreadPoolExecutor(THREADS) as pool:
-        votes = pool.map(abusix_votes, remaining.values())
-        for asn, asn_votes in zip(remaining, votes, strict=True):
-            found[asn] = best_mailbox(asn_votes)
+        votes = pool.map(lambda own: abusix_votes(query_names(own)), prefixes.values())
+        return dict(zip(prefixes, votes, strict=True))
+
+
+def build() -> None:
+    holders, blocks = delegations()
+    found = {asn: box for asn, box in ripe_mailboxes().items() if asn in holders}
+    remaining = holders.keys() - found.keys()
+
+    asked = {holders[asn] for asn in remaining} & blocks.keys()
+    votes = ask_abusix({holder: set(blocks[holder]) for holder in asked})
+    own = {holder: best_mailbox(boxes) for holder, boxes in votes.items()}
+
+    owners: dict[str, set[str]] = {}
+    known = [(holders[asn], box) for asn, box in found.items()]
+    for holder, box in [*known, *own.items()]:
+        owners.setdefault(box, set()).add(holder)
+
+    announced = announced_prefixes()
+    unanswered = {asn for asn in remaining & announced.keys() if not own.get(holders[asn])}
+    votes = ask_abusix({asn: announced[asn] for asn in unanswered})
+    print(f"{len(holders)} asns, {len(found)} from RIPE, {len(unanswered)} without own blocks")
+
+    for asn in remaining:
+        holder = holders[asn]
+        candidates = Counter({box: count for box, count in votes.get(asn, {}).items()
+                              if holder in owners.get(box, {holder})
+                              and box not in PROVIDER_MAILBOXES})
+        found[asn] = own.get(holder) or best_mailbox(candidates)
+
     with open(OUTPUT, "w") as out:
         out.write("asn\tabuse_email\n")
         for asn in sorted(found):

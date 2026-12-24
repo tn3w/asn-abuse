@@ -14,8 +14,10 @@ asn	abuse_email
 3320	abuse@telekom.de
 ```
 
-About 93,000 of ~123,000 delegated ASNs (~75%), IPv4 and IPv6.
-Rebuilt every Monday from the delegated ASN list, the RIPE database (about a third of
-all ASNs) and the [Abusix](https://abusix.com/contact-db/) contact zone for the rest.
+About 106,000 of ~124,000 delegated ASNs (~86%), IPv4 and IPv6.
+Rebuilt every Monday. The RIPE database names the contact of about a third of all ASNs.
+For the rest, the [Abusix](https://abusix.com/contact-db/) contact zone is asked about the
+address blocks that the holder of the ASN holds itself. Holders without own blocks are judged
+by what they announce, but never get the mailbox of another holder.
 
 Build it yourself with `python3 main.py`, std library only, about a minute.
