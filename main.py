@@ -14,9 +14,11 @@ import random
 import re
 import socket
 import struct
+import time
 import urllib.request
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPException
 from threading import local
 
 DELEGATED_URL = (
@@ -77,11 +79,22 @@ def sample(prefixes: list[tuple[int, str]]) -> list[str]:
     return [address for _, address in largest + rest]
 
 
+def download(url: str) -> bytes:
+    request = urllib.request.Request(url, headers={"User-Agent": "asn-abuse"})
+    for pause in (5, 30, 60, None):
+        try:
+            with urllib.request.urlopen(request, timeout=120) as response:
+                return response.read()
+        except (OSError, HTTPException):
+            if pause is None:
+                raise
+            time.sleep(pause)
+
+
 def delegations() -> tuple[dict[int, str], dict[str, list[tuple[int, str]]]]:
     """The holder of every ASN a registry has handed out, routed or not, and the prefix
     length and start address of every block of a holder."""
-    with urllib.request.urlopen(DELEGATED_URL, timeout=60) as response:
-        lines = response.read().decode(errors="replace").splitlines()
+    lines = download(DELEGATED_URL).decode(errors="replace").splitlines()
     holders: dict[int, str] = {}
     blocks: dict[str, list[tuple[int, str]]] = {}
     for line in lines:
@@ -105,8 +118,7 @@ def latest_routeviews_file(folder: str, prefix: str) -> str:
     today = datetime.date.today()
     for day in (today, today.replace(day=1) - datetime.timedelta(days=1)):
         url = ROUTEVIEWS_URL.format(folder, day)
-        with urllib.request.urlopen(url, timeout=60) as response:
-            listing = response.read().decode(errors="replace")
+        listing = download(url).decode(errors="replace")
         names = re.findall(rf"{prefix}-\d{{8}}-\d{{4}}\.pfx2as\.gz", listing)
         if names:
             return url + max(names)
@@ -117,8 +129,7 @@ def read_table(folder: str, prefix: str) -> list[tuple[int, int, str]]:
     """ASN, prefix length and start address of every prefix in a RouteViews dump,
     counting each origin of a prefix that has several."""
     url = latest_routeviews_file(folder, prefix)
-    with urllib.request.urlopen(url, timeout=120) as response:
-        table = gzip.decompress(response.read()).decode(errors="replace")
+    table = gzip.decompress(download(url)).decode(errors="replace")
     rows = []
     for line in table.splitlines():
         address, length, origins = line.split("\t")
@@ -129,8 +140,7 @@ def read_table(folder: str, prefix: str) -> list[tuple[int, int, str]]:
 
 def read_apnic_table(url: str) -> list[tuple[int, int, str]]:
     """ASN, prefix length and start address of every prefix in one APNIC table."""
-    with urllib.request.urlopen(url, timeout=60) as response:
-        table = response.read().decode(errors="replace")
+    table = download(url).decode(errors="replace")
     rows = []
     for line in table.splitlines():
         parts = line.split()
@@ -142,9 +152,7 @@ def read_apnic_table(url: str) -> list[tuple[int, int, str]]:
 
 def read_range_table(url: str) -> list[tuple[int, int, str]]:
     """ASN, prefix length and start address of every routed address range."""
-    request = urllib.request.Request(url, headers={"User-Agent": "asn-abuse"})
-    with urllib.request.urlopen(request, timeout=120) as response:
-        table = gzip.decompress(response.read()).decode(errors="replace")
+    table = gzip.decompress(download(url)).decode(errors="replace")
     rows = []
     for line in table.splitlines():
         first, last, asn = line.split("\t")[:3]
@@ -158,8 +166,7 @@ def read_range_table(url: str) -> list[tuple[int, int, str]]:
 
 def read_dump(name: str, keys: set[str]):
     """The wanted attributes of every object in a RIPE database dump."""
-    with urllib.request.urlopen(RIPE_DUMP_URL.format(name), timeout=300) as response:
-        text = gzip.decompress(response.read()).decode(errors="replace")
+    text = gzip.decompress(download(RIPE_DUMP_URL.format(name))).decode(errors="replace")
     for block in text.split("\n\n"):
         pairs = [line.split(":", 1) for line in block.splitlines() if ":" in line]
         yield [(key.lower(), value.strip()) for key, value in pairs
