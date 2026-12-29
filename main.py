@@ -4,6 +4,7 @@ Takes the abuse mailbox from the RIPE database where it has one. For every other
 it asks Abusix for the contact of the address blocks that the holder of the ASN holds
 itself. Only holders without such blocks are judged by the prefixes the ASN announces,
 which may belong to others, so a mailbox of another holder does not count there.
+Mailboxes on domains that no longer exist are left out.
 """
 
 import datetime
@@ -30,6 +31,8 @@ RIPE_DUMP_URL = "https://ftp.ripe.net/ripe/dbase/split/ripe.db.{}.gz"
 ABUSIX_ZONE = "abuse-contacts.abusix.zone"
 ABUSIX_SERVER = "rbldns-geo.abusix.zone"
 OUTPUT = "abuse-contacts.tsv"
+RESOLVERS = ("1.1.1.1", "8.8.8.8", "9.9.9.9")
+NO_SUCH_DOMAIN = 3
 SAMPLES = 8
 THREADS = 128
 TIMEOUT = 3
@@ -267,6 +270,32 @@ def query_txt(name: str) -> str:
     return ""
 
 
+def is_gone(domain: str) -> bool:
+    """Whether every resolver that answers says that a domain does not exist."""
+    answers = [reply_code(domain, resolver) for resolver in RESOLVERS]
+    known = [code for code in answers if code is not None]
+    return len(known) > 1 and all(code == NO_SUCH_DOMAIN for code in known)
+
+
+def reply_code(domain: str, resolver: str) -> int | None:
+    query_id = random.getrandbits(16)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+        client.settimeout(TIMEOUT)
+        try:
+            client.sendto(encode_query(query_id, domain), (resolver, 53))
+            reply = client.recv(1500)
+        except OSError:
+            return None
+    return reply[3] & 0x0F if reply[:2] == struct.pack(">H", query_id) else None
+
+
+def gone_domains(mailboxes: set[str]) -> set[str]:
+    domains = sorted({mailbox.partition("@")[2] for mailbox in mailboxes})
+    with ThreadPoolExecutor(THREADS) as pool:
+        gone = pool.map(is_gone, domains)
+        return {domain for domain, is_lost in zip(domains, gone) if is_lost}
+
+
 def abusix_votes(names: list[str]) -> Counter[str]:
     """Every mailbox Abusix names for an ASN's sampled prefixes, unfiltered."""
     votes: Counter[str] = Counter()
@@ -283,15 +312,21 @@ def best_mailbox(votes: Counter[str]) -> str | None:
 
 
 def ask_abusix(prefixes: dict) -> dict:
-    """The votes of Abusix for each key of the prefixes."""
+    """The votes of Abusix for each key of the prefixes, for domains that exist."""
     with ThreadPoolExecutor(THREADS) as pool:
         votes = pool.map(lambda own: abusix_votes(query_names(own)), prefixes.values())
-        return dict(zip(prefixes, votes, strict=True))
+        votes = dict(zip(prefixes, votes, strict=True))
+    gone = gone_domains({mailbox for boxes in votes.values() for mailbox in boxes})
+    return {key: Counter({box: count for box, count in boxes.items()
+                          if box.partition("@")[2] not in gone})
+            for key, boxes in votes.items()}
 
 
 def build() -> None:
     holders, blocks = delegations()
     found = {asn: box for asn, box in ripe_mailboxes().items() if asn in holders}
+    gone = gone_domains(set(found.values()))
+    found = {asn: box for asn, box in found.items() if box.partition("@")[2] not in gone}
     remaining = holders.keys() - found.keys()
 
     asked = {holders[asn] for asn in remaining} & blocks.keys()
