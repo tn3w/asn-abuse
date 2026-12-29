@@ -19,5 +19,6 @@ Rebuilt every Monday. The RIPE database names the contact of about a third of al
 For the rest, the [Abusix](https://abusix.com/contact-db/) contact zone is asked about the
 address blocks that the holder of the ASN holds itself. Holders without own blocks are judged
 by what they announce, but never get the mailbox of another holder.
+Mailboxes on domains that no longer exist are left out.
 
 Build it yourself with `python3 main.py`, std library only, about a minute.
