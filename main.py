@@ -271,10 +271,10 @@ def query_txt(name: str) -> str:
 
 
 def is_gone(domain: str) -> bool:
-    """Whether every resolver that answers says that a domain does not exist."""
-    answers = [reply_code(domain, resolver) for resolver in RESOLVERS]
-    known = [code for code in answers if code is not None]
-    return len(known) > 1 and all(code == NO_SUCH_DOMAIN for code in known)
+    """Whether every resolver says that a domain does not exist."""
+    # One in a hundred is gone, so the first answer nearly always spares the others.
+    resolvers = random.sample(RESOLVERS, len(RESOLVERS))
+    return all(reply_code(domain, resolver) == NO_SUCH_DOMAIN for resolver in resolvers)
 
 
 def reply_code(domain: str, resolver: str) -> int | None:
